@@ -64,12 +64,16 @@ def _build_moderation_executor(
             except Exception as e:
                 log_error(context, action="fetch_local_rules", error=e)
 
-            openai_client = OpenAI(api_key=cfg.openai_api_key)
+            if cfg.detection_mode == "bedrock":
+                # Bedrock のクライアントは ViolationDetector が作る (Lambda の実行ロールの権限で呼ぶ)
+                llm_client, judge_model = None, cfg.bedrock_model_id
+            else:
+                llm_client, judge_model = OpenAI(api_key=cfg.openai_api_key), cfg.openai_model
             log_info(context, action="info_text", text=text[:20]) # 違反対象のメッセージ最初の20文字を記録
-            
+
             result = run_moderation(
-                openai_client,
-                cfg.openai_model,
+                llm_client,
+                judge_model,
                 text,
                 extra_articles=extra_articles,
             )
