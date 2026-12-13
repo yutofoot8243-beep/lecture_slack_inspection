@@ -8,14 +8,14 @@ providers:
     label: bedrock-nova-lite
     config:
       mode: bedrock
-      model: amazon.nova-lite-v1:0   # 地域によっては推論プロファイルの ID（例: apac.amazon.nova-lite-v1:0）
+      model: apac.amazon.nova-lite-v1:0   # 推論プロファイルの ID。講座の AWS 環境（ap-northeast-1）では amazon.nova-lite-v1:0 を直接呼べなかった
       workers: 2                     # スロットリング（ThrottlingException）が出たら下げる
   # Nova Micro とも比べるときは、下の行を有効にする（費用と時間は 2 倍）
   # - id: file://provider.py
   #   label: bedrock-nova-micro
   #   config:
   #     mode: bedrock
-  #     model: us.amazon.nova-micro-v1:0
+  #     model: apac.amazon.nova-micro-v1:0   # Nova Micro は推論プロファイルでしか呼べない
   #     workers: 2
 
 prompts:
