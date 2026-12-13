@@ -145,8 +145,16 @@ class InfraStack(Stack):
             "DetectionMode",
             type="String",
             default="auto",
-            allowed_values=["auto", "llm_score", "decisions", "luna"],
-            description="Violation detection mode (auto, llm_score, decisions, luna; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions).",
+            allowed_values=["auto", "llm_score", "decisions", "luna", "bedrock"],
+            description="Violation detection mode (auto, llm_score, decisions, luna, bedrock; auto resolves to llm_score if OPENAI_MODEL is gpt-4o-mini, otherwise decisions). bedrock uses BedrockModelId via Amazon Bedrock and does not read the OpenAI key.",
+        )
+
+        bedrock_model_id = CfnParameter(
+            self,
+            "BedrockModelId",
+            type="String",
+            default="amazon.nova-lite-v1:0",
+            description="Amazon Bedrock model ID or inference profile ID (e.g. apac.amazon.nova-lite-v1:0) used when DetectionMode is bedrock.",
         )
 
         min_severity_to_alert = CfnParameter(
@@ -205,6 +213,7 @@ class InfraStack(Stack):
                 "NOTION_WS_LIST_DB_ID": notion_ws_list_db_id.value_as_string,
                 "OPENAI_MODEL": openai_model.value_as_string,
                 "DETECTION_MODE": detection_mode.value_as_string,
+                "BEDROCK_MODEL_ID": bedrock_model_id.value_as_string,
                 "MIN_SEVERITY_TO_ALERT": min_severity_to_alert.value_as_string,
                 "USE_MOCK_OPENAI": "false",
             },
@@ -381,6 +390,18 @@ class InfraStack(Stack):
                 get_param_arn(notion_api_key_param_name.value_as_string),
             ],
         )
+
+        # Bedrock での判定 (DETECTION_MODE=bedrock)。Converse API の呼び出しには bedrock:InvokeModel が要る。
+        # 対象は Amazon Nova に絞る。推論プロファイル (apac.・us. など) は、プロファイルと、転送先の地域の
+        # 基盤モデルの両方に権限が要るので、基盤モデルは地域を * にする
+        bedrock_policy = iam.PolicyStatement(
+            actions=["bedrock:InvokeModel"],
+            resources=[
+                "arn:aws:bedrock:*::foundation-model/amazon.nova-*",
+                f"arn:aws:bedrock:{self.region}:{self.account}:inference-profile/*amazon.nova-*",
+            ],
+        )
+        lambda_a.add_to_role_policy(bedrock_policy)
 
         lambda_a.add_to_role_policy(runtime_policy)
         lambda_b.add_to_role_policy(runtime_policy)
