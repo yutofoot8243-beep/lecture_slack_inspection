@@ -1,7 +1,7 @@
 from typing import Optional
 from openai import OpenAI
 from .models import ModerationResult, normalize_result
-from .violation_detector import ViolationDetector
+from .violation_detector import JUDGE_ERROR_PREFIX, ViolationDetector
 
 
 
@@ -41,11 +41,15 @@ def run_moderation(
             "confidence": result.confidence,
             "article_id": result.article_id,
             "method": result.method,
+            # True のときだけ失敗とみなす (テストなどで detect の結果が別の型でも誤って失敗にしない)
+            "judge_failed": getattr(result, "judge_failed", False) is True,
         })
     except Exception as e:
+        # ViolationDetector そのものの例外 (設定の誤り・条文の読み込みの失敗など)。「違反なし」と区別する (ISS-01)
         print(f"Detection error: {e}")
         return normalize_result({
             "is_violation": False,
-            "rationale": f"Error: {e}",
+            "rationale": f"{JUDGE_ERROR_PREFIX}: {e}",
             "method": None,
+            "judge_failed": True,
         })

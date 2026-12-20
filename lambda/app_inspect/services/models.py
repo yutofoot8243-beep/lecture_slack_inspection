@@ -15,6 +15,8 @@ class ModerationResult:
     confidence: float = 0.0
     article_id: str | None = None
     method: str | None = None
+    # 判定できなかった (LLM の呼び出しの失敗など)。is_violation は False のまま、見逃しにしないよう運営に知らせる
+    judge_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,8 @@ def normalize_result(raw: dict) -> ModerationResult:
         confidence=raw.get("confidence", 0.0),
         article_id=raw.get("article_id"),
         method=method,
+        # 判定できなかった結果は違反にしない (警告の対象にはしない)。見逃しにしないための通知は呼び出し側で行う
+        judge_failed=bool(raw.get("judge_failed", False)) and not is_violation,
     )
 
 

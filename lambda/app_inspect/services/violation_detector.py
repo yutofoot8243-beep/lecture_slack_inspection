@@ -40,6 +40,10 @@ BEDROCK_MODEL_ERROR_CODE = "ModelErrorException"
 BEDROCK_RETRY_TEMPERATURE = 0.3
 BEDROCK_MODEL_ERROR_RETRIES = 1
 
+# 判定の失敗 (LLM の呼び出しの例外・答えの形の誤り)。結果は「違反なし」にするが judge_failed を立て、
+# 呼び出し側で「判定できなかった」として扱えるようにする (ISS-01。理由の先頭はこの文字列で、評価の harness も見る)
+JUDGE_ERROR_PREFIX = "LLM判定エラー"
+
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 _COMMON_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "common", "data")
 
@@ -131,6 +135,8 @@ class DetectionResult:
     article_id: Optional[str]
     category: Optional[str]
     reason: str
+    # 判定できなかった (is_violation は False だが、違反でないと判定したのではない)
+    judge_failed: bool = False
 
 
 class ViolationDetector:
@@ -237,6 +243,7 @@ class ViolationDetector:
             article_id=aid,
             category=category,
             reason=reason,
+            judge_failed=bool(result.get("judge_failed", False)),
         )
 
     def _normalize_article_id(self, article_id: Optional[str]) -> Optional[str]:
@@ -297,7 +304,8 @@ class ViolationDetector:
                 "confidence": 0.0,
                 "article_id": None,
                 "category": None,
-                "reason": f"LLM判定エラー: {e}",
+                "reason": f"{JUDGE_ERROR_PREFIX}: {e}",
+                "judge_failed": True,
             }
 
     def _choose_article(self, text: str, candidates: list[dict]) -> dict:
@@ -655,5 +663,6 @@ class ViolationDetector:
                 "confidence": 0.0,
                 "article_id": None,
                 "category": None,
-                "reason": f"LLM判定エラー: {e}",
+                "reason": f"{JUDGE_ERROR_PREFIX}: {e}",
+                "judge_failed": True,
             }
