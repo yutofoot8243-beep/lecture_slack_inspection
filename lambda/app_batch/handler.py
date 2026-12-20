@@ -16,6 +16,20 @@ from .services.config import load_config
 from .services.scanner import iter_channel_messages
 
 SERVICE = "app_batch"
+# Lambda の残り時間がこれを切ったら、次の投稿を判定せずに止め、next_oldest を返す (続きから再開できるように)。
+# 1 投稿の判定の最悪の時間 (予算 25 秒 + 最後の呼び出し 約 26 秒) と記録の時間より長くする (docs/pjt04/o8_review.md の R4)
+BATCH_TIME_RESERVE_MS = 70_000
+
+
+def _remaining_ms(context: Any) -> Optional[int]:
+    get = getattr(context, "get_remaining_time_in_millis", None)
+    if not callable(get):
+        return None
+    try:
+        v = get()
+    except Exception:
+        return None
+    return v if isinstance(v, (int, float)) else None
 
 
 def lambda_handler(event: dict, context: Any) -> dict:
@@ -44,14 +58,30 @@ def lambda_handler(event: dict, context: Any) -> dict:
         duplicates = 0
         judge_failed = 0
         next_oldest: Optional[str] = None
+        # 続きの実行に latest として渡す値。conversations.history は新しい投稿から順に返し、latest はその ts 自身を
+        # 含まないので、最後に判定した投稿の ts を渡すと、まだ判定していない古い側から続く。
+        # (next_oldest は止まった投稿の ts で、oldest に渡すと判定済みの新しい側を読み直す。互換のため残す)
+        next_latest: Optional[str] = None
+        last_ts: Optional[str] = None
+        stopped_by_time = False
 
         for msg in iter_channel_messages(slack, channel_id, oldest=oldest, latest=latest, sleep_ms=cfg.sleep_ms):
             if scanned >= cfg.max_messages_per_invoke:
                 next_oldest = msg.get("ts")
-                log_info(ctx, action="max_reached", next_oldest=next_oldest)
+                next_latest = last_ts or latest
+                log_info(ctx, action="max_reached", next_oldest=next_oldest, next_latest=next_latest)
+                break
+            remaining = _remaining_ms(context)
+            if remaining is not None and remaining < BATCH_TIME_RESERVE_MS:
+                next_oldest = msg.get("ts")
+                next_latest = last_ts or latest
+                stopped_by_time = True
+                log_info(ctx, action="time_reserve_reached", next_oldest=next_oldest, next_latest=next_latest,
+                         remaining_ms=remaining)
                 break
 
             scanned += 1
+            last_ts = msg.get("ts")
             text = msg.get("text", "").strip()
             if not text:
                 continue
@@ -102,6 +132,8 @@ def lambda_handler(event: dict, context: Any) -> dict:
             "judge_failed": judge_failed,
             "dry_run": dry_run,
             "next_oldest": next_oldest,
+            "next_latest": next_latest,
+            "stopped_by_time": stopped_by_time,
         }
         log_info(ctx, action="batch_done", **result)
         return result
