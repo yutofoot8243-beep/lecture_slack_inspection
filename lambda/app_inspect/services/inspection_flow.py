@@ -3,13 +3,14 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from common.notion_client import NotionClient
-from common.observability import log_error, log_info
+from common.observability import emit_metric, log_error, log_info
 
 from ..components.slack_identity import resolve_slack_identity
 from ..components.slack_notifier import (
     send_edit_closed_reply,
     send_edit_still_violation_reply,
     send_new_violation_alert,
+    send_judge_failed_alert,
 )
 from .models import InspectEvent, ModerationResult, severity_rank
 from .violation_transition import decide_edit_transition
@@ -158,6 +159,53 @@ def _create_violation_record_and_alert(
     return {"statusCode": 200, "body": "ok"}
 
 
+def _notify_judge_failed(
+    *,
+    context: Any,
+    cfg: Any,
+    inspect_event: InspectEvent,
+    slack_client: Any,
+    result: ModerationResult,
+    edited: bool,
+) -> dict:
+    """判定できなかった投稿を、記録 (ログ・メトリクス) し、運営に知らせる (O-4・ISS-01)。
+
+    これまでは「違反なし」と同じに扱われ、ログにもメトリクスにも残らなかった。知らせるのに失敗しても、
+    ログとメトリクスは残す
+    """
+    log_error(
+        context,
+        action="judge_failed",
+        error=RuntimeError(result.rationale or "judge failed"),
+        message_ts=inspect_event.message_ts,
+        edited=edited,
+    )
+    emit_metric(context, "JudgeFailed", 1)
+    try:
+        post_link = None
+        try:
+            post_link = slack_client.chat_getPermalink(
+                channel=inspect_event.channel_id,
+                message_ts=inspect_event.message_ts,
+            ).get("permalink")
+        except Exception as e:  # リンクが取れなくても知らせる
+            log_error(context, action="judge_failed_permalink", error=e)
+        send_judge_failed_alert(
+            slack_client=slack_client,
+            cfg=cfg,
+            raw_user_id=inspect_event.user_id,
+            raw_channel_id=inspect_event.channel_id,
+            post_text=inspect_event.text,
+            post_link=post_link,
+            reason=result.rationale,
+            edited=edited,
+        )
+    except Exception as e:
+        log_error(context, action="judge_failed_alert", error=e)
+        return {"statusCode": 200, "body": "error_handled"}
+    return {"statusCode": 200, "body": "judge_failed"}
+
+
 def handle_new_message(
     *,
     context: Any,
@@ -168,6 +216,12 @@ def handle_new_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    if getattr(result, "judge_failed", False) is True:
+        return _notify_judge_failed(
+            context=context, cfg=cfg, inspect_event=inspect_event,
+            slack_client=slack_client, result=result, edited=False,
+        )
 
     if not result.is_violation or severity_rank(result.severity) < severity_rank(cfg.min_severity_to_alert):
         log_info(context, action="judge", result="not_violation")
@@ -197,6 +251,15 @@ def handle_edited_message(
     moderate_text: Callable[[str], ModerationResult],
 ) -> dict:
     result = moderate_text(inspect_event.text)
+
+    if getattr(result, "judge_failed", False) is True:
+        # 判定できなかったのに「違反ではなくなった」として対応終了にすると、違反の投稿を閉じてしまう。
+        # 記録の状態は変えずに、運営に知らせる
+        return _notify_judge_failed(
+            context=context, cfg=cfg, inspect_event=inspect_event,
+            slack_client=slack_client, result=result, edited=True,
+        )
+
     existing_page = notion.find_violation_by_message_ts(inspect_event.message_ts)
 
     decision = decide_edit_transition(

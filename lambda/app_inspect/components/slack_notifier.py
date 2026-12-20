@@ -125,6 +125,37 @@ def send_edit_still_violation_reply(
     )
 
 
+def send_judge_failed_alert(
+    *,
+    slack_client: Any,
+    cfg: Any,
+    raw_user_id: str,
+    raw_channel_id: str,
+    post_text: str,
+    post_link: str | None,
+    reason: str,
+    edited: bool = False,
+) -> dict:
+    """判定できなかった投稿を運営のチャンネルに知らせる (任意要件 O-4・ISS-01)。
+
+    違反ではないと判定したのではないので、黙って「違反なし」にすると見逃しになる。運営が目で確かめられるように、
+    投稿へのリンクと失敗の理由を送る。警告のボタンは付けない (違反と判定していないため。必要なら運営が手で対応する)
+    """
+    kind = "編集された投稿" if edited else "投稿"
+    link_line = f"\n投稿リンク: {post_link}" if post_link else ""
+    user_line = f"<@{raw_user_id}>" if raw_user_id else "（不明）"
+    return slack_client.chat_postMessage(
+        channel=cfg.alert_private_channel_id,
+        text=(
+            f"〖判定できなかった{kind}〗LLM での判定に失敗したため、違反かどうかを確かめられませんでした。"
+            "内容を確かめてください。\n"
+            f"投稿者: {user_line}　チャンネル: <#{raw_channel_id}>{link_line}\n"
+            f"投稿: {_truncate_text(post_text)}\n"
+            f"失敗の理由: {_truncate_text(reason, 300)}"
+        ),
+    )
+
+
 def send_edit_closed_reply(
     *,
     slack_client: Any,
