@@ -23,7 +23,15 @@ TAGS = ["category", "degree", "intent", "noise", "length"]
 
 
 def lang_group(lang: str) -> str:
-    return lang if lang in MAIN_LANGS else "mixed"
+    """言語ごとの集計の分け方。「ja+en」のような言語混在の投稿はまとめて mixed にする。
+    提供のデータセットに無い言語（追加の評価用データ。extra/）は、その言語のまま数える"""
+    return "mixed" if "+" in lang else lang
+
+
+def single_langs(records) -> list[str]:
+    """1 回目の結果に出てくる単一の言語（提供のデータセットの 6 言語を先に、ほかは名前の順）"""
+    seen = {r["vars"]["language"] for r in records if "+" not in r["vars"]["language"]}
+    return [l for l in MAIN_LANGS if l in seen] + sorted(seen - set(MAIN_LANGS))
 
 
 def load_runs(paths: list[Path]) -> list[dict[str, dict]]:
@@ -91,7 +99,8 @@ def main() -> int:
     print("| " + " | ".join(header) + " |")
     print("|" + "---|" * len(header))
     rows = []
-    for key in MAIN_LANGS + ["mixed", "全体"]:
+    langs = single_langs(first.values())
+    for key in langs + ["mixed", "全体"]:
         s = st.get(key)
         if not s:
             continue
@@ -131,12 +140,12 @@ def main() -> int:
     by_sc: dict[str, dict[str, bool]] = defaultdict(dict)
     for rec in first.values():
         v, o = rec["vars"], rec["out"]
-        if v["language"] in MAIN_LANGS and not o.get("error"):
+        if v["language"] in langs and not o.get("error"):
             by_sc[v["scenario_id"]][v["language"]] = bool(o.get("is_violation"))
-    full = [sc for sc, d in by_sc.items() if len(d) == len(MAIN_LANGS)]
+    full = [sc for sc, d in by_sc.items() if len(d) == len(langs)]
     split = sorted(sc for sc in full if len(set(by_sc[sc].values())) > 1)
     print()
-    print(f"- 言語の間の一致: 6 言語がそろったシナリオ {len(full)} 件のうち、判定が全言語で同じ {len(full) - len(split)} 件（{ratio(len(full) - len(split), len(full))}）"
+    print(f"- 言語の間の一致: {len(langs)} 言語がそろったシナリオ {len(full)} 件のうち、判定が全言語で同じ {len(full) - len(split)} 件（{ratio(len(full) - len(split), len(full))}）"
           + (f"。分かれたシナリオ: {', '.join(split)}" if split else ""))
 
     # 安定性（2 回以上あるとき）
