@@ -35,7 +35,8 @@ def lambda_handler(event: dict, context: Any) -> dict:
 
         cfg = load_config(team_id)
         slack = WebClient(token=cfg.slack_bot_token)
-        openai_client = None if cfg.use_mock_openai else OpenAI(api_key=cfg.openai_api_key)
+        # Bedrock のときはクライアントを渡さない (ViolationDetector が Lambda の実行ロールの権限で boto3 から作る)
+        openai_client = None if cfg.use_mock_openai or _use_bedrock(cfg) else OpenAI(api_key=cfg.openai_api_key)
         notion = NotionClient(cfg.notion_api_key, cfg.notion_db_id, cfg.notion_articles_db_id) if not dry_run else None
 
         scanned = 0
@@ -102,6 +103,10 @@ def lambda_handler(event: dict, context: Any) -> dict:
         return _error(str(e))
 
 
+def _use_bedrock(cfg) -> bool:
+    return getattr(cfg, "detection_mode", "") == "bedrock"
+
+
 def _moderate(cfg, openai_client, text: str) -> ModerationResult:
     if cfg.use_mock_openai:
         is_mock = "違反" in text
@@ -117,7 +122,7 @@ def _moderate(cfg, openai_client, text: str) -> ModerationResult:
         )
     result = run_moderation(
         openai_client,
-        cfg.openai_model,
+        cfg.bedrock_model_id if _use_bedrock(cfg) else cfg.openai_model,
         text,
     )
     if result.is_violation:

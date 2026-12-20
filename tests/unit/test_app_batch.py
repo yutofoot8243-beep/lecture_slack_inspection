@@ -129,3 +129,80 @@ def test_moderate_passes_model_to_run_moderation(mocker):
         "gpt-5.1-mini",
         "sample",
     )
+
+
+class TestBedrockMode:
+    """DETECTION_MODE=bedrock のとき、app_batch も app_inspect と同じく Bedrock で判定する"""
+
+    def _patch_secrets(self, mocker):
+        mocker.patch("app_batch.services.config.get_parameter_by_name", return_value="xoxb-test")
+        return mocker.patch("app_batch.services.config.get_secret", return_value="secret")
+
+    def test_load_config_bedrock_skips_openai_key(self, mocker, monkeypatch):
+        get_secret = self._patch_secrets(mocker)
+        monkeypatch.setenv("DETECTION_MODE", "Bedrock")
+        monkeypatch.setenv("BEDROCK_MODEL_ID", "apac.amazon.nova-lite-v1:0")
+
+        from app_batch.services.config import load_config
+        cfg = load_config("T1")
+
+        assert cfg.detection_mode == "bedrock"
+        assert cfg.bedrock_model_id == "apac.amazon.nova-lite-v1:0"
+        assert cfg.openai_api_key == ""
+        read = [c.args[0] for c in get_secret.call_args_list]
+        assert "OPENAI_API_KEY_PARAM_NAME" not in read
+        assert "NOTION_API_KEY_PARAM_NAME" in read
+
+    def test_load_config_bedrock_default_model(self, mocker, monkeypatch):
+        self._patch_secrets(mocker)
+        monkeypatch.setenv("DETECTION_MODE", "bedrock")
+        monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
+
+        from app_batch.services.config import load_config
+        from app_inspect.services.config import DEFAULT_BEDROCK_MODEL_ID
+        assert load_config("T1").bedrock_model_id == DEFAULT_BEDROCK_MODEL_ID
+
+    def test_load_config_other_mode_reads_openai_key(self, mocker, monkeypatch):
+        get_secret = self._patch_secrets(mocker)
+        monkeypatch.setenv("DETECTION_MODE", "luna")
+
+        from app_batch.services.config import load_config
+        cfg = load_config("T1")
+
+        assert cfg.openai_api_key == "secret"
+        assert "OPENAI_API_KEY_PARAM_NAME" in [c.args[0] for c in get_secret.call_args_list]
+
+    def test_moderate_passes_bedrock_model(self, mocker):
+        cfg = MagicMock()
+        cfg.use_mock_openai = False
+        cfg.detection_mode = "bedrock"
+        cfg.bedrock_model_id = "apac.amazon.nova-lite-v1:0"
+        cfg.openai_model = "gpt-5.1-mini"
+
+        run_mock = mocker.patch("app_batch.handler.run_moderation")
+        run_mock.return_value = MagicMock(is_violation=False)
+
+        _moderate(cfg, None, "sample")
+
+        run_mock.assert_called_once_with(None, "apac.amazon.nova-lite-v1:0", "sample")
+
+    def test_handler_does_not_create_openai_client(self, mocker):
+        cfg = MagicMock()
+        cfg.use_mock_openai = False
+        cfg.detection_mode = "bedrock"
+        cfg.bedrock_model_id = "apac.amazon.nova-lite-v1:0"
+        cfg.max_messages_per_invoke = 10
+        cfg.sleep_ms = 0
+        mocker.patch("app_batch.handler.load_config", return_value=cfg)
+        mocker.patch("app_batch.handler.WebClient")
+        mocker.patch("app_batch.handler.iter_channel_messages", return_value=iter([{"ts": "1.0", "text": "投稿", "user": "U1"}]))
+        openai_cls = mocker.patch("app_batch.handler.OpenAI")
+        run_mock = mocker.patch("app_batch.handler.run_moderation")
+        run_mock.return_value = MagicMock(is_violation=False)
+
+        from app_batch.handler import lambda_handler
+        result = lambda_handler({"team_id": "T1", "channel_id": "C1", "dry_run": True}, _fake_aws_context())
+
+        assert result["ok"] is True
+        openai_cls.assert_not_called()
+        run_mock.assert_called_once_with(None, "apac.amazon.nova-lite-v1:0", "投稿")
