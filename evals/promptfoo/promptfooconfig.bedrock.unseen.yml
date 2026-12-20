@@ -1,0 +1,41 @@
+# 追加の評価用データ（任意要件 O-1）での Bedrock 版の評価の設定
+# データ: extra/unseen_posts.jsonl（自作の架空の投稿 128 件。データセットに無い 16 種類 × 8 言語。作り方は extra/README.md）
+# テストケースは extra/testcases_unseen.yaml（python load_dataset.py extra/unseen_posts.jsonl --output extra/testcases_unseen.yaml で作る）
+# 改善が未知の投稿にも効くかを確かめるためのもので、改善の手がかりにはしない。ベースラインと改善版を同じ設定で測って比べる:
+#   promptfoo eval -c promptfooconfig.bedrock.unseen.yml --repeat 3 --no-cache -o output/bedrock_lite_unseen.json
+description: slack inspection - ViolationDetector eval (self-made unseen posts, Amazon Bedrock)
+
+providers:
+  - id: file://provider.py
+    label: bedrock-nova-lite
+    config:
+      mode: bedrock
+      model: apac.amazon.nova-lite-v1:0    # 講座の AWS 環境（ap-northeast-1）では推論プロファイルでしか呼べない
+
+prompts:
+  - "{{text}}"
+
+defaultTest:
+  assert:
+    - type: javascript
+      metric: Detection
+      value: |
+        if (output.error) {
+          return { pass: false, score: 0, reason: `判定の失敗: ${output.error}` };
+        }
+        const ok = output.is_violation === context.vars.expected_is_violation;
+        return { pass: ok, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_is_violation} got=${output.is_violation} (${output.method})` };
+    - type: javascript
+      metric: Article
+      weight: 0
+      value: |
+        if (output.error || !context.vars.expected_is_violation || !output.is_violation) {
+          return { pass: true, score: 1, reason: '対象外' };
+        }
+        const ok = output.article_id === context.vars.expected_article;
+        return { pass: true, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_article} got=${output.article_id}` };
+
+tests:
+  - file://extra/testcases_unseen.yaml
