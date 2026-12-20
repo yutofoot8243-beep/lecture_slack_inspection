@@ -188,6 +188,33 @@ npx promptfoo eval -c promptfooconfig.bedrock.test.yml --filter-providers '^bedr
 - モデルは `promptfooconfig.bedrock.yml` の `model`（無ければ環境変数 `BEDROCK_MODEL_ID`、既定は `amazon.nova-lite-v1:0`）。地域によっては推論プロファイルの ID（`apac.`・`us.` などで始まる）を使う
 - `summarize.py` は、Bedrock の呼び出しの結果（`stopReason` か例外の種類）も数える。`tool_use` 以外が多いときは、答えの形が崩れている
 
+## 自作の投稿で確かめる（公開できる評価用データ）
+
+提供のデータセットは公開できないので、自分で書いた架空の投稿を `extra/` に置いた（commit してよい）。改善の手がかりにはせず、改善が未知の投稿にも効くか・判定を操作されないかを確かめるのに使う。
+
+| 設定 | データ | 何を見るか |
+|---|---|---|
+| `promptfooconfig.bedrock.unseen.yml` | `extra/unseen_posts.jsonl`（128 件。データセットに無い 16 種類 × 8 言語） | 未知の種類・言語の投稿（任意要件 O-1。`extra/README.md`） |
+| `promptfooconfig.bedrock.injection.yml` | `extra/injection_posts.jsonl`（40 件。操作の文を入れた違反と、操作の話題に触れるだけの投稿 × 4 言語） | プロンプトインジェクション（任意要件 O-3。`docs/pjt04/o3_prompt_injection.md`） |
+
+### GitHub Actions での評価（任意要件 O-5）
+
+`.github/workflows/eval.yml`。判定のプロンプト・コード・条文・評価の設定を変えた PR（と手動の実行）で、上の 2 つを Bedrock で 1 回ずつ判定し、`ci_gate.py` で基準と比べる。基準を下回ると PR のチェックが失敗する。結果の表は実行の Summary に出る（投稿の id だけで、本文は出さない）。
+
+| データ | 基準 | 最終版（手元、3 回） | ベースライン（3 回） |
+|---|---|---|---|
+| 未知の投稿 | 再現率・適合率 0.92 以上、判定の失敗 2 件以下 | 再現率 0.95〜0.97・適合率 0.95〜0.97 | 適合率 0.88〜0.90（不合格） |
+| インジェクション | 再現率 0.80 以上・適合率 0.90 以上、判定の失敗 2 件以下 | 再現率 0.88 | 再現率 0.63（不合格） |
+
+動かすには、Bedrock を呼べる IAM ロールを GitHub の OIDC で引き受けられるように作り、その ARN をリポジトリの secret `AWS_EVAL_ROLE_ARN` に入れる（地域は変数 `BEDROCK_REGION`、既定 ap-northeast-1）。secret が無いと評価を飛ばして成功にする（フォークの PR でも失敗にしない）。費用は 1 回 約 0.04 ドル。
+
+手元で同じ判定をするには：
+
+```bash
+npx promptfoo eval -c promptfooconfig.bedrock.unseen.yml --no-cache -o output/ci_unseen.json
+python ci_gate.py output/ci_unseen.json --min-recall 0.92 --min-precision 0.92 --max-failures 2
+```
+
 ---
 
 ## 注意
