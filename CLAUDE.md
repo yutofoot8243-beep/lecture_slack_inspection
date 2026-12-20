@@ -26,11 +26,12 @@ cdk diff
 
 `infra/tests/` is out of date (it still expects 2 Lambdas and the old SSM parameter names) and fails; CI does not run it — `cdk-synth.yml` runs `cdk synth` instead. Production deploys go through the manual `deploy.yml` workflow (`workflow_dispatch`).
 
-**Prompt evaluation (from `lecture_slack_inspection/evals/`):**
+**Prompt evaluation (from `lecture_slack_inspection/evals/promptfoo/`):** see `evals/README.md`. The Bedrock configs call the production `ViolationDetector` through `harness.py`:
 ```bash
-npm install
-npx promptfoo eval
+npx promptfoo eval -c promptfooconfig.bedrock.dev.yml --repeat 3 --no-cache -o output/dev.json   # tune on dev only
+python summarize.py output/dev.json                                                              # per-language FN/FP, stability, latency, cost
 ```
+`datasets/` and `output/` hold the provided dataset and results that include post text: never commit them, and never use `promptfoo --share`. `split_dataset.py` splits by scenario (seed 20261125) into dev (214) / test (140); `test` is for the final comparison only.
 
 ## Architecture
 
@@ -51,7 +52,10 @@ All functions share a single Dockerfile (`lambda/Dockerfile`) but each image exc
 
 `handler.py` → `services/inspection_flow.py` → `services/moderation.py` → `services/violation_detector.py`
 
-Detection is a **single LLM judge over all articles**. `ViolationDetector.detect()` concatenates every article in `common/data/articles.json` plus any per-workspace `extra_articles` and sends them with the post to the model. Prompt is `services/data/prompts/judge_violation.txt`, `response_format` is `judge_violation.response_format.json`; the model returns a `violation_score` 0–100 and the violation threshold is `>= 51`.
+Every mode passes **all articles** (`common/data/articles.json` plus any per-workspace `extra_articles`) with the post. The mode comes from `DETECTION_MODE` (`auto` / `llm_score` / `decisions` / `luna` / `bedrock`; `auto` picks `llm_score` for `gpt-4o-mini*`, `bedrock` for `amazon.nova*`, otherwise `decisions`):
+- `llm_score`: one OpenAI call with `judge_violation.txt` / `judge_violation.response_format.json`; `violation_score >= 51` is a violation.
+- `decisions` / `luna`: OpenAI Decisions API, or the 2-stage chat pipeline (`_judge_by_chat_pipeline`: stage 1 warn/safe + 3 candidate articles, stage 2 picks one article only when stage 1 says warn).
+- `bedrock` (the PJT04 work): the same 2-stage pipeline on Amazon Bedrock Converse (`BEDROCK_MODEL_ID`, default `amazon.nova-lite-v1:0`; evaluated with `apac.amazon.nova-lite-v1:0` in ap-northeast-1). JSON comes from a single tool forced by `toolChoice` (Nova's `inputSchema` accepts only `type`/`properties`/`required` at the top level), temperature 0. Stage 1 uses `judge_decision.txt` + `judge_decision_bedrock_output.txt`: the output order is act → policy → candidates → reason → **decision last**, followed by 8 hand-written warn/safe examples (judge by what the poster does, not the topic). Values outside the enums / candidate list are a **judge failure**, not "safe". `ModelErrorException` is retried once at temperature 0.3. The prefix before `## 投稿内容` (policy + all articles, identical for every post) is sent before a `cachePoint` block for prompt caching; `BEDROCK_PROMPT_CACHE=false` disables it. Do not move the post section to the end to widen the cache: that doubled false positives in evaluation.
 
 The old **RAG** (top-3 article retrieval via embeddings) and the **NG-word fast-path** (`services/data/ng_patterns.json`) were both **removed** (commit `0f1147d`) — the model context is large enough to pass the full ~24-article rule set every time. `ng_patterns.json` is dead and `text-embedding-*` is no longer used; do not reintroduce them without checking the `violation_detector.py` module docstring.
 
@@ -67,9 +71,9 @@ Posts by users whose Slack `real_name` contains `松尾研` are skipped (staff a
 
 Two config sources, distinguished in `services/config.py`:
 - **Secrets** (signing secret, OpenAI key, Notion key) come from AWS SSM Parameter Store via `common/secret_manager.py`, read by name (env var `FOO_PARAM_NAME` holds the SSM parameter path); values are cached in-process.
-- **Plain env vars** (set by CDK in `infra_stack.py`): `OPENAI_MODEL`, `NOTION_DB_ID`, `NOTION_ARTICLES_DB_ID` (条文マスタ), `NOTION_WS_LIST_DB_ID` (workspace list), `NOTION_TEMPLATE_DB_ID` (warning-message templates, `common/template_manager.py`), `NOTION_HEALTH_DB_ID` (per-Lambda run status, `common/health.py`), `MIN_SEVERITY_TO_ALERT`, `USE_MOCK_OPENAI`.
+- **Plain env vars** (set by CDK in `infra_stack.py`): `DETECTION_MODE`, `BEDROCK_MODEL_ID` (CDK parameters `DetectionMode` / `BedrockModelId`; in `bedrock` mode the OpenAI key is not read), `OPENAI_MODEL`, `NOTION_DB_ID`, `NOTION_ARTICLES_DB_ID` (条文マスタ), `NOTION_WS_LIST_DB_ID` (workspace list), `NOTION_TEMPLATE_DB_ID` (warning-message templates, `common/template_manager.py`), `NOTION_HEALTH_DB_ID` (per-Lambda run status, `common/health.py`), `MIN_SEVERITY_TO_ALERT`, `USE_MOCK_OPENAI`.
 
-Per-workspace tokens are read at request time from `SLACK_INSTALLATION_PARAM_PREFIX/<team_id>/bot_token` and `.../<team_id>/alert_channel_id` — `load_config(team_id)` requires both or raises. The OpenAI model is **not** hardcoded; it comes from `OPENAI_MODEL`.
+Per-workspace tokens are read at request time from `SLACK_INSTALLATION_PARAM_PREFIX/<team_id>/bot_token` and `.../<team_id>/alert_channel_id` — `load_config(team_id)` requires both or raises. The OpenAI model is **not** hardcoded; it comes from `OPENAI_MODEL`. Known gap: `app_batch` gets `DETECTION_MODE` but not `BEDROCK_MODEL_ID` or the `bedrock:InvokeModel` permission, and passes `OPENAI_MODEL` to the detector, so it does not work with `DetectionMode=bedrock` yet.
 
 ### Notion integration
 
@@ -81,17 +85,17 @@ Status lifecycle: `未対応` → `警告済み` → `期限超過` → `再警�
 
 ### Test setup
 
-`tests/conftest.py` injects all required env vars via `autouse` fixture and provides `mock_external_services` (mocks SignatureVerifier, WebClient, OpenAI, NotionClient, secret_manager). The `lambda/` directory is added to `sys.path` so handlers import directly. Contract fixtures live in `contracts/fixtures/`.
+`tests/conftest.py` injects all required env vars via `autouse` fixture and provides `mock_external_services` (mocks SignatureVerifier, WebClient, OpenAI, NotionClient, secret_manager). Bedrock tests (`tests/unit/test_violation_detector_bedrock.py`) pass a fake Converse client and never call AWS. The `lambda/` directory is added to `sys.path` so handlers import directly. Contract fixtures live in `contracts/fixtures/`.
 
 ## Key files
 
-- `lambda/app_inspect/services/violation_detector.py` — full-articles LLM judge (read its module docstring before changing detection)
+- `lambda/app_inspect/services/violation_detector.py` — full-articles LLM judge, all modes incl. `bedrock` (read its module docstring before changing detection)
 - `lambda/app_inspect/services/violation_transition.py` — edit-event state machine
 - `lambda/app_inspect/services/inspection_flow.py` — orchestrates new vs edited message flows
 - `lambda/app_alert/services/actions.py` — approve/dismiss/rewarn/close button handlers
 - `lambda/common/notion_client.py` — all Notion DB operations
 - `lambda/common/secret_manager.py` — SSM Parameter Store access with in-process cache
 - `lambda/common/observability.py` — structured logging and CloudWatch metrics
-- `lambda/app_inspect/services/data/prompts/judge_violation.txt` — LLM judge prompt (edit to tune detection)
+- `lambda/app_inspect/services/data/prompts/judge_violation.txt` — `llm_score` prompt; `judge_decision.txt` + `judge_decision_bedrock_output.txt` — `bedrock` stage-1 prompt (re-run the dev eval after any edit)
 - `docs/notion_db_schema.md` — authoritative Notion DB schema reference
 - `infra/stacks/infra_stack.py` — all CDK resources (API GW, Lambdas, IAM, EventBridge)
