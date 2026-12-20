@@ -34,6 +34,11 @@ BEDROCK_TEMPERATURE = 0.0
 BEDROCK_MAX_TOKENS = 512
 BEDROCK_CONNECT_TIMEOUT_SECONDS = 5
 BEDROCK_READ_TIMEOUT_SECONDS = 20
+# モデルがツールの入力として不正な並びを出すと ModelErrorException になる。temperature 0 では同じ呼び出しを繰り返しても
+# 同じ出力になるので、このときだけ temperature を少し上げて 1 回だけ呼び直す (判定の失敗は本番では取りこぼしになるため)
+BEDROCK_MODEL_ERROR_CODE = "ModelErrorException"
+BEDROCK_RETRY_TEMPERATURE = 0.3
+BEDROCK_MODEL_ERROR_RETRIES = 1
 
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 _COMMON_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "common", "data")
@@ -368,23 +373,34 @@ class ViolationDetector:
         # Nova のツールの inputSchema は、最上位に type・properties・required しか書けない
         # (https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html)
         tool_schema = {k: v for k, v in schema.items() if k in ("type", "properties", "required")}
-        resp = self._get_bedrock_client().converse(
-            modelId=self.judge_model,
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            inferenceConfig={"temperature": BEDROCK_TEMPERATURE, "maxTokens": BEDROCK_MAX_TOKENS},
-            toolConfig={
-                "tools": [
-                    {
-                        "toolSpec": {
-                            "name": tool_name,
-                            "description": "判定の結果を、決まった形で返す",
-                            "inputSchema": {"json": tool_schema},
-                        }
+        tool_config = {
+            "tools": [
+                {
+                    "toolSpec": {
+                        "name": tool_name,
+                        "description": "判定の結果を、決まった形で返す",
+                        "inputSchema": {"json": tool_schema},
                     }
-                ],
-                "toolChoice": {"tool": {"name": tool_name}},
-            },
-        )
+                }
+            ],
+            "toolChoice": {"tool": {"name": tool_name}},
+        }
+        temperature = BEDROCK_TEMPERATURE
+        for attempt in range(BEDROCK_MODEL_ERROR_RETRIES + 1):
+            try:
+                resp = self._get_bedrock_client().converse(
+                    modelId=self.judge_model,
+                    messages=[{"role": "user", "content": [{"text": prompt}]}],
+                    inferenceConfig={"temperature": temperature, "maxTokens": BEDROCK_MAX_TOKENS},
+                    toolConfig=tool_config,
+                )
+                break
+            except Exception as e:
+                code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code")
+                if code != BEDROCK_MODEL_ERROR_CODE or attempt == BEDROCK_MODEL_ERROR_RETRIES:
+                    raise
+                logger.warning("Bedrock %s, retrying with temperature=%s", code, BEDROCK_RETRY_TEMPERATURE)
+                temperature = BEDROCK_RETRY_TEMPERATURE
         for block in resp.get("output", {}).get("message", {}).get("content", []):
             tool_use = block.get("toolUse")
             if tool_use and tool_use.get("name") == tool_name:

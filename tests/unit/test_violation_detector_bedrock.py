@@ -9,6 +9,7 @@ import pytest
 import requests
 
 from app_inspect.services.violation_detector import (
+    BEDROCK_RETRY_TEMPERATURE,
     BEDROCK_TEMPERATURE,
     ViolationDetector,
     _DECISION_TEXT_PLACEHOLDER,
@@ -200,6 +201,54 @@ def test_bedrock_client_exception_is_error(articles_file, openai_client):
     assert result.is_violation is False
     assert result.reason.startswith("LLM判定エラー")
     assert "ThrottlingException" in result.reason
+
+
+def _model_error():
+    from botocore.exceptions import ClientError
+    return ClientError(
+        {"Error": {"Code": "ModelErrorException", "Message": "Model produced invalid sequence as part of ToolUse."}},
+        "Converse")
+
+
+# ModelErrorException (ツールの入力が不正な並び) のときだけ、temperature を上げて 1 回呼び直す
+def test_bedrock_model_error_retried_with_higher_temperature(articles_file, openai_client):
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [
+        _model_error(),
+        _tool_response("warn_decision_cands", {"decision": "safe", "candidates": [], "reason": "雑談"}),
+    ]
+
+    result = _detector(articles_file, openai_client, bedrock).detect("text")
+
+    assert result.is_violation is False
+    assert not result.reason.startswith("LLM判定エラー")
+    temps = [c.kwargs["inferenceConfig"]["temperature"] for c in bedrock.converse.call_args_list]
+    assert temps == [BEDROCK_TEMPERATURE, BEDROCK_RETRY_TEMPERATURE]
+    assert BEDROCK_RETRY_TEMPERATURE > BEDROCK_TEMPERATURE
+
+
+# 呼び直しても ModelErrorException なら判定の失敗 (呼び直しは 1 回だけ)
+def test_bedrock_model_error_twice_is_error(articles_file, openai_client):
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = [_model_error(), _model_error()]
+
+    result = _detector(articles_file, openai_client, bedrock).detect("text")
+
+    assert bedrock.converse.call_count == 2
+    assert result.reason.startswith("LLM判定エラー")
+    assert "ModelErrorException" in result.reason
+
+
+# ModelErrorException 以外 (スロットリングなど) はここでは呼び直さない
+def test_bedrock_other_client_error_not_retried(articles_file, openai_client):
+    from botocore.exceptions import ClientError
+    bedrock = MagicMock()
+    bedrock.converse.side_effect = ClientError({"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "Converse")
+
+    result = _detector(articles_file, openai_client, bedrock).detect("text")
+
+    assert bedrock.converse.call_count == 1
+    assert result.reason.startswith("LLM判定エラー")
 
 
 # 2 段目で候補に無い条文を返したら、候補の先頭を使う (予備経路と同じ扱い)
