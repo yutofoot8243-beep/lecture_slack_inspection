@@ -1,0 +1,49 @@
+# Bedrock 版（bedrock モード）の評価を、開発用（dev）のデータだけで行う設定
+# 合否の基準は promptfooconfig.bedrock.yml と同じ。違いはテストケース（datasets/testcases_dev.yaml）と、
+# Nova Lite と Micro の両方を並べていること。モデルを選ぶ・改善するときは dev だけを見る（test は最後に測る）
+#
+# 1 回の実行では 1 つのモデルだけを流す（summarize.py は 1 つのプロバイダーの結果を前提にしているため）:
+#   promptfoo eval -c promptfooconfig.bedrock.dev.yml --filter-providers '^bedrock-nova-lite$' --repeat 3 --no-cache -o output/bedrock_lite_dev.json
+#   promptfoo eval -c promptfooconfig.bedrock.dev.yml --filter-providers '^bedrock-nova-micro$' --repeat 3 --no-cache -o output/bedrock_micro_dev.json
+# 単価（BEDROCK_PRICE_IN・BEDROCK_PRICE_OUT・BEDROCK_PRICE_CACHED）はモデルごとに違うので、実行のたびに合わせる
+description: slack inspection - ViolationDetector eval (PJT04 dataset dev split, Amazon Bedrock)
+
+providers:
+  - id: file://provider.py
+    label: bedrock-nova-lite
+    config:
+      mode: bedrock
+      model: apac.amazon.nova-lite-v1:0    # 講座の AWS 環境（ap-northeast-1）では推論プロファイルでしか呼べない
+  - id: file://provider.py
+    label: bedrock-nova-micro
+    config:
+      mode: bedrock
+      model: apac.amazon.nova-micro-v1:0
+
+prompts:
+  - "{{text}}"
+
+defaultTest:
+  assert:
+    - type: javascript
+      metric: Detection
+      value: |
+        if (output.error) {
+          return { pass: false, score: 0, reason: `判定の失敗: ${output.error}` };
+        }
+        const ok = output.is_violation === context.vars.expected_is_violation;
+        return { pass: ok, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_is_violation} got=${output.is_violation} (${output.method})` };
+    - type: javascript
+      metric: Article
+      weight: 0
+      value: |
+        if (output.error || !context.vars.expected_is_violation || !output.is_violation) {
+          return { pass: true, score: 1, reason: '対象外' };
+        }
+        const ok = output.article_id === context.vars.expected_article;
+        return { pass: true, score: ok ? 1 : 0,
+                 reason: `expected=${context.vars.expected_article} got=${output.article_id}` };
+
+tests:
+  - file://datasets/testcases_dev.yaml
