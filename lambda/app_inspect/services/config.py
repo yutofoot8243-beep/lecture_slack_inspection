@@ -26,7 +26,9 @@ class InspectConfig:
     bedrock_model_id: str = ""
 
 
-DEFAULT_BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0"
+# 推論プロファイル (地域をまたぐ推論)。その地域だけのオンデマンドより、Bedrock の上限が 2 倍ある
+# (毎分 400 リクエスト・40 万トークン。docs/pjt04/o8_review.md の R1)。評価もこれで行った
+DEFAULT_BEDROCK_MODEL_ID = "apac.amazon.nova-lite-v1:0"
 
 
 def load_signing_secret() -> str:

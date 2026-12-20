@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -32,8 +33,15 @@ TOP_K = 3
 # (https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html)
 BEDROCK_TEMPERATURE = 0.0
 BEDROCK_MAX_TOKENS = 512
-BEDROCK_CONNECT_TIMEOUT_SECONDS = 5
-BEDROCK_READ_TIMEOUT_SECONDS = 20
+# 待ち時間と再試行 (課題 5・docs/pjt04/o8_review.md の R2)。1 回の呼び出しの最悪の時間は、およそ
+# 試行の回数 × (接続 + 読み取りの待ち時間) = 2 × (3 + 10) = 26 秒 (+ 再試行の前の待ち)。判定の時間は通常 1 秒前後
+BEDROCK_CONNECT_TIMEOUT_SECONDS = 3
+BEDROCK_READ_TIMEOUT_SECONDS = 10
+# boto3 の standard モードの再試行 (ThrottlingException・一時的なエラーを、待ちを入れて再試行する)。最初の 1 回を含む回数
+BEDROCK_MAX_ATTEMPTS = 2
+# 1 投稿の判定にかける時間の予算 (秒)。これを過ぎたら新しい呼び出しを始めず、判定の失敗にする (運営に通知される。O-4)。
+# 予算の終わりに始めた呼び出しも終わるよう、app_inspect の Lambda の上限は 60 秒にしている (25 + 26 + 記録・通知)
+BEDROCK_JUDGE_BUDGET_SECONDS = 25.0
 # モデルがツールの入力として不正な並びを出すと ModelErrorException になる。temperature 0 では同じ呼び出しを繰り返しても
 # 同じ出力になるので、このときだけ temperature を少し上げて 1 回だけ呼び直す (判定の失敗は本番では取りこぼしになるため)
 BEDROCK_MODEL_ERROR_CODE = "ModelErrorException"
@@ -53,6 +61,19 @@ _RESPONSE_FORMAT_PATH = os.path.join(_PROMPTS_DIR, "judge_violation.response_for
 _DECISION_TEXT_PLACEHOLDER = "(input の投稿)"
 # judge_decision.txt の投稿の欄の見出し。bedrock ではここから後ろだけを、キャッシュの区切りの後ろに置く
 _POST_SECTION_HEADING = "## 投稿内容"
+
+
+def _bedrock_judge_budget_seconds() -> float:
+    """1 投稿の判定の時間の予算 (環境変数 BEDROCK_JUDGE_BUDGET_SEC。不正な値なら既定)"""
+    try:
+        v = float(os.environ.get("BEDROCK_JUDGE_BUDGET_SEC", BEDROCK_JUDGE_BUDGET_SECONDS))
+    except ValueError:
+        return BEDROCK_JUDGE_BUDGET_SECONDS
+    return v if v > 0 else BEDROCK_JUDGE_BUDGET_SECONDS
+
+
+class JudgeBudgetExceeded(TimeoutError):
+    """判定の時間の予算を使い切った (新しい Bedrock の呼び出しを始めない)"""
 
 
 def _bedrock_prompt_cache_enabled() -> bool:
@@ -164,6 +185,8 @@ class ViolationDetector:
         self.judge_model = judge_model
         # bedrock モードのときだけ使う。渡されなければ初回の呼び出しで boto3 から作る
         self._bedrock_client = bedrock_client
+        # 判定の時間の予算の期限 (time.monotonic())。detect() のたびに決める
+        self._deadline: Optional[float] = None
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
@@ -205,6 +228,7 @@ class ViolationDetector:
         extra_articles は WS ローカルルール条文。
         各要素は {id, article, content, [category, regulation]} を持つ想定。
         """
+        self._deadline = time.monotonic() + _bedrock_judge_budget_seconds()
         articles = list(self.articles)
         if extra_articles:
             articles.extend(extra_articles)
@@ -395,6 +419,7 @@ class ViolationDetector:
                 config=Config(
                     connect_timeout=BEDROCK_CONNECT_TIMEOUT_SECONDS,
                     read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                    retries={"mode": "standard", "total_max_attempts": BEDROCK_MAX_ATTEMPTS},
                 ),
             )
         return self._bedrock_client
@@ -425,6 +450,10 @@ class ViolationDetector:
         }
         temperature = BEDROCK_TEMPERATURE
         for attempt in range(BEDROCK_MODEL_ERROR_RETRIES + 1):
+            # 予算を過ぎていたら、新しい呼び出しを始めない (Lambda の上限で強制終了されると、何も残らないため)
+            if self._deadline is not None and time.monotonic() >= self._deadline:
+                raise JudgeBudgetExceeded(
+                    f"判定の時間の予算 ({_bedrock_judge_budget_seconds():.0f} 秒) を使い切った")
             try:
                 resp = self._get_bedrock_client().converse(
                     modelId=self.judge_model,

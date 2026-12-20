@@ -153,8 +153,8 @@ class InfraStack(Stack):
             self,
             "BedrockModelId",
             type="String",
-            default="amazon.nova-lite-v1:0",
-            description="Amazon Bedrock model ID or inference profile ID (e.g. apac.amazon.nova-lite-v1:0) used when DetectionMode is bedrock.",
+            default="apac.amazon.nova-lite-v1:0",
+            description="Amazon Bedrock model ID or inference profile ID used when DetectionMode is bedrock. The APAC inference profile has twice the on-demand quota (400 RPM / 400k TPM vs 200 / 200k).",
         )
 
         min_severity_to_alert = CfnParameter(
@@ -198,7 +198,9 @@ class InfraStack(Stack):
                 directory="../lambda/",
                 exclude=["app_alert", "app_oauth", "app_remind", "app_batch", "app_admin"],
             ),
-            timeout=Duration.seconds(30),
+            # bedrock の判定は時間の予算 (25 秒) を過ぎると新しい呼び出しを始めないが、予算の終わりに始めた呼び出しと
+            # 記録・通知が終わるまで待つ (API Gateway は 29 秒で Slack に返事をするが、Lambda は最後まで動く)
+            timeout=Duration.seconds(60),
             memory_size=512,
             log_retention=logs.RetentionDays.ONE_WEEK,
             environment={
