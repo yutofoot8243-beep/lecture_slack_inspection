@@ -3,6 +3,11 @@
 旧仕様の RAG (関連条文 top_k=3 抽出) と NG ワード即確定経路は廃止済。
 context が十分広いモデルを用いる前提かつ、条文数も少数 (24+α) なので、
 articles.json + extra_articles (WS ローカルルール) を全部 LLM に渡す方式に統一。
+
+bedrock モード: 予備経路 (luna) と同じ 2 段の判定 (warn/safe と条文の候補 → 条文を 1 つ選ぶ) を、
+Amazon Bedrock の Converse API で行う。OpenAI の json_schema の代わりに、ツールを 1 つだけ渡して
+toolChoice で呼ばせ、その入力 (toolUse.input) を JSON の答えとして読む。Bedrock は enum を守る保証が
+無いので、答えの値はコードで確かめ、範囲外なら判定の失敗として扱う。
 """
 from functools import lru_cache
 import json
@@ -23,6 +28,18 @@ DECISION_WARN_THRESHOLD = 0.5
 
 TOP_K = 3
 
+# Bedrock (Converse API)。ツール呼び出しでは temperature=0 (greedy) が推奨されている
+# (https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html)
+BEDROCK_TEMPERATURE = 0.0
+BEDROCK_MAX_TOKENS = 512
+BEDROCK_CONNECT_TIMEOUT_SECONDS = 5
+BEDROCK_READ_TIMEOUT_SECONDS = 20
+# モデルがツールの入力として不正な並びを出すと ModelErrorException になる。temperature 0 では同じ呼び出しを繰り返しても
+# 同じ出力になるので、このときだけ temperature を少し上げて 1 回だけ呼び直す (判定の失敗は本番では取りこぼしになるため)
+BEDROCK_MODEL_ERROR_CODE = "ModelErrorException"
+BEDROCK_RETRY_TEMPERATURE = 0.3
+BEDROCK_MODEL_ERROR_RETRIES = 1
+
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 _COMMON_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "common", "data")
 
@@ -30,6 +47,13 @@ _PROMPTS_DIR = os.path.join(_DATA_DIR, "prompts")
 _RESPONSE_FORMAT_PATH = os.path.join(_PROMPTS_DIR, "judge_violation.response_format.json")
 
 _DECISION_TEXT_PLACEHOLDER = "(input の投稿)"
+# judge_decision.txt の投稿の欄の見出し。bedrock ではここから後ろだけを、キャッシュの区切りの後ろに置く
+_POST_SECTION_HEADING = "## 投稿内容"
+
+
+def _bedrock_prompt_cache_enabled() -> bool:
+    """Bedrock のプロンプトキャッシュを使うか (環境変数 BEDROCK_PROMPT_CACHE。既定は使う。false・0・no で使わない)"""
+    return os.environ.get("BEDROCK_PROMPT_CACHE", "true").strip().lower() not in ("false", "0", "no")
 
 _RESPONSE_FORMAT_CACHE: Optional[dict] = None
 
@@ -116,15 +140,18 @@ class ViolationDetector:
         judge_model: str,
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        bedrock_client=None,
     ):
         self.client = openai_client
         self.judge_model = judge_model
+        # bedrock モードのときだけ使う。渡されなければ初回の呼び出しで boto3 から作る
+        self._bedrock_client = bedrock_client
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -132,6 +159,8 @@ class ViolationDetector:
             judge_model_norm = (self.judge_model or "").strip().lower()
             if judge_model_norm.startswith("gpt-4o-mini"):
                 resolved_mode = "llm_score"
+            elif "amazon.nova" in judge_model_norm:
+                resolved_mode = "bedrock"
             else:
                 resolved_mode = "decisions"
             logger.info(
@@ -181,6 +210,9 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        elif self.detection_mode == "bedrock":
+            result = self._judge_by_chat_pipeline(text, articles)
+            method = "Bedrock"
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -302,17 +334,98 @@ class ViolationDetector:
             },
         }
 
+        r = self._structured_json(prompt, response_format)
+        if self.detection_mode == "bedrock" and r.get("article_id") not in candidate_ids:
+            # Bedrock は enum を守る保証が無い。候補外なら失敗とし、_pick_article の予備 (候補の先頭) に任せる
+            raise ValueError(f"article_id is not in candidates: {r.get('article_id')!r}")
+        return {
+            "article_id": r.get("article_id"),
+            "reason": r.get("reason", ""),
+        }
+
+    def _structured_json(self, prompt: str, response_format: dict, cache_prefix: Optional[str] = None) -> dict:
+        """JSON の形を決めて LLM に答えさせ、dict で返す。
+
+        OpenAI: response_format (json_schema) をそのまま渡す (従来どおり)。
+        Bedrock: 同じスキーマのツールを 1 つ渡し、toolChoice でそのツールを呼ばせて、入力を答えとして読む。
+        cache_prefix: 投稿ごとに変わらないプロンプトの前半 (Bedrock ではキャッシュの区切りの前に置く)
+        """
+        if self.detection_mode == "bedrock":
+            js = response_format["json_schema"]
+            return self._converse_json(prompt, js["name"], js["schema"], cache_prefix=cache_prefix)
+        if cache_prefix:
+            prompt = cache_prefix + prompt
+
         resp = self.client.chat.completions.create(
             model=self.judge_model,
             messages=[{"role": "user", "content": prompt}],
             response_format=response_format,
         )
         content = (resp.choices[0].message.content or "").strip()
-        r = json.loads(content) if content else {}
-        return {
-            "article_id": r.get("article_id"),
-            "reason": r.get("reason", ""),
+        return json.loads(content) if content else {}
+
+    def _get_bedrock_client(self):
+        if self._bedrock_client is None:
+            import boto3
+            from botocore.config import Config
+
+            self._bedrock_client = boto3.client(
+                "bedrock-runtime",
+                region_name=os.environ.get("BEDROCK_REGION") or None,
+                config=Config(
+                    connect_timeout=BEDROCK_CONNECT_TIMEOUT_SECONDS,
+                    read_timeout=BEDROCK_READ_TIMEOUT_SECONDS,
+                ),
+            )
+        return self._bedrock_client
+
+    def _converse_json(self, prompt: str, tool_name: str, schema: dict, cache_prefix: Optional[str] = None) -> dict:
+        # cache_prefix があれば、それとキャッシュの区切り (cachePoint) を投稿の前に置く。区切りより前が
+        # キャッシュから読まれると、その分の入力の単価が下がる (Nova Lite: 0.072 → 0.018 USD / 100 万トークン)。
+        # Nova は区切りより前に 1,000 トークン以上が要り、キャッシュは 5 分で切れる
+        # (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
+        if cache_prefix:
+            content = [{"text": cache_prefix}, {"cachePoint": {"type": "default"}}, {"text": prompt}]
+        else:
+            content = [{"text": prompt}]
+        # Nova のツールの inputSchema は、最上位に type・properties・required しか書けない
+        # (https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html)
+        tool_schema = {k: v for k, v in schema.items() if k in ("type", "properties", "required")}
+        tool_config = {
+            "tools": [
+                {
+                    "toolSpec": {
+                        "name": tool_name,
+                        "description": "判定の結果を、決まった形で返す",
+                        "inputSchema": {"json": tool_schema},
+                    }
+                }
+            ],
+            "toolChoice": {"tool": {"name": tool_name}},
         }
+        temperature = BEDROCK_TEMPERATURE
+        for attempt in range(BEDROCK_MODEL_ERROR_RETRIES + 1):
+            try:
+                resp = self._get_bedrock_client().converse(
+                    modelId=self.judge_model,
+                    messages=[{"role": "user", "content": content}],
+                    inferenceConfig={"temperature": temperature, "maxTokens": BEDROCK_MAX_TOKENS},
+                    toolConfig=tool_config,
+                )
+                break
+            except Exception as e:
+                code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code")
+                if code != BEDROCK_MODEL_ERROR_CODE or attempt == BEDROCK_MODEL_ERROR_RETRIES:
+                    raise
+                logger.warning("Bedrock %s, retrying with temperature=%s", code, BEDROCK_RETRY_TEMPERATURE)
+                temperature = BEDROCK_RETRY_TEMPERATURE
+        for block in resp.get("output", {}).get("message", {}).get("content", []):
+            tool_use = block.get("toolUse")
+            if tool_use and tool_use.get("name") == tool_name:
+                answer = tool_use.get("input")
+                if isinstance(answer, dict):
+                    return answer
+        raise ValueError(f"Bedrock response has no toolUse for {tool_name} (stopReason={resp.get('stopReason')})")
 
     def _pick_article(
         self,
@@ -435,14 +548,42 @@ class ViolationDetector:
         articles_text = _articles_text(articles)
 
         template = _load_prompt("judge_decision.txt")
-        part1 = _render_template(template, articles_text=articles_text).replace(
-            _DECISION_TEXT_PLACEHOLDER, text
-        )
+        rendered = _render_template(template, articles_text=articles_text)
+        part1 = rendered.replace(_DECISION_TEXT_PLACEHOLDER, text)
         part2 = _load_prompt("article_guide.txt")
-        part3 = _load_prompt("judge_decision_chat_output.txt")
-        prompt = part1 + part2 + part3
-
         article_ids = [a["id"] for a in articles]
+        candidates_schema = {
+            "type": "array",
+            "items": {"type": "string", "enum": article_ids},
+        }
+        if self.detection_mode == "bedrock":
+            # bedrock: 考えてから決めさせる。行為の要約 (日本語) → 当てはまる運営方針 → 条文の候補 → 理由 → decision の順に
+            # 書かせる (プロパティの順序もこの順)。decision を先に書かせると、条文の候補は正しいのに decision だけ safe に
+            # なる取りこぼしや、単語に反応した誤検知が出ていた。予備経路 (luna) の出力指示は変えない
+            part3 = _load_prompt("judge_decision_bedrock_output.txt")
+            properties = {
+                "act": {"type": "string"},
+                "policy": {"type": "string"},
+                "candidates": candidates_schema,
+                "reason": {"type": "string"},
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+            }
+        else:
+            part3 = _load_prompt("judge_decision_chat_output.txt")
+            properties = {
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+                "candidates": candidates_schema,
+                "reason": {"type": "string"},
+            }
+        prompt = part1 + part2 + part3
+        cache_prefix = None
+        post_at = rendered.rfind(_POST_SECTION_HEADING)
+        if self.detection_mode == "bedrock" and _bedrock_prompt_cache_enabled() and post_at >= 0:
+            # 投稿の欄より前 (方針・条文) をキャッシュする。並び順は変えない (投稿の欄 → 条文の選び方 → 例・出力の指示)。
+            # 例・出力の指示までキャッシュに入れようと投稿を最後に回すと、dev の誤検知が増えた (5.3 → 10 件)
+            cache_prefix = rendered[:post_at]
+            prompt = rendered[post_at:].replace(_DECISION_TEXT_PLACEHOLDER, text) + part2 + part3
+
         response_format = {
             "type": "json_schema",
             "json_schema": {
@@ -450,30 +591,21 @@ class ViolationDetector:
                 "strict": True,
                 "schema": {
                     "type": "object",
-                    "properties": {
-                        "decision": {"type": "string", "enum": ["warn", "safe"]},
-                        "candidates": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": article_ids},
-                        },
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["decision", "candidates", "reason"],
+                    "properties": properties,
+                    "required": list(properties),
                     "additionalProperties": False,
                 },
             },
         }
 
+        tag = "[bedrock]" if self.detection_mode == "bedrock" else "[luna]"
         try:
-            resp = self.client.chat.completions.create(
-                model=self.judge_model,
-                messages=[{"role": "user", "content": prompt}],
-                response_format=response_format,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            r = json.loads(content) if content else {}
+            r = self._structured_json(prompt, response_format, cache_prefix=cache_prefix)
 
             decision = r.get("decision")
+            if self.detection_mode == "bedrock" and decision not in ("warn", "safe"):
+                # enum の外の値を黙って safe にしない (取りこぼしと区別できなくなるため)
+                raise ValueError(f"decision is not warn/safe: {decision!r}")
             is_warn = (decision == "warn")
             step1_reason = r.get("reason", "")
 
@@ -501,10 +633,14 @@ class ViolationDetector:
                 article_id, step2_reason = self._pick_article(
                     text, candidate_ids, articles, step1_reason
                 )
-                final_reason = f"[luna] {step2_reason}"
+                final_reason = f"{tag} {step2_reason}"
             else:
                 article_id = None
-                final_reason = f"[luna] {step1_reason}"
+                final_reason = f"{tag} {step1_reason}"
+                policy = r.get("policy")
+                if self.detection_mode == "bedrock" and isinstance(policy, str) and policy.strip():
+                    # 取りこぼしの分析のため、どの方針に当てはめて safe にしたかを残す
+                    final_reason += f" (方針: {policy.strip()})"
 
             return {
                 "is_violation": is_warn,
