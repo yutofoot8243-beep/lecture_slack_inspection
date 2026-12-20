@@ -339,6 +339,7 @@ class InfraStack(Stack):
                 "NOTION_DB_ID": notion_db_id.value_as_string,
                 "NOTION_ARTICLES_DB_ID": notion_articles_db_id.value_as_string,
                 "DETECTION_MODE": detection_mode.value_as_string,
+                "BEDROCK_MODEL_ID": bedrock_model_id.value_as_string,
                 "USE_MOCK_OPENAI": "false",
                 "BATCH_MAX_MESSAGES_PER_INVOKE": "2000",
                 "BATCH_SLEEP_MS": "100",
@@ -402,6 +403,8 @@ class InfraStack(Stack):
             ],
         )
         lambda_a.add_to_role_policy(bedrock_policy)
+        # app_batch も同じ検出器で判定するので、同じ権限が要る
+        lambda_e.add_to_role_policy(bedrock_policy)
 
         lambda_a.add_to_role_policy(runtime_policy)
         lambda_b.add_to_role_policy(runtime_policy)

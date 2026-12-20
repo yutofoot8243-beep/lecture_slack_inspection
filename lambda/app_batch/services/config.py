@@ -1,6 +1,7 @@
 import os
 from dataclasses import dataclass
 from common.secret_manager import get_secret, get_parameter_by_name
+from app_inspect.services.config import DEFAULT_BEDROCK_MODEL_ID
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,10 @@ class BatchConfig:
     max_messages_per_invoke: int
     sleep_ms: int
 
+    # 判定方式 (DETECTION_MODE を小文字にしたもの)。"bedrock" のときは OpenAI のキーを読まず、Bedrock で判定する (app_inspect と同じ)
+    detection_mode: str = ""
+    bedrock_model_id: str = ""
+
 
 def _get_env(name: str, default: str = "") -> str:
     return os.getenv(name, default)
@@ -30,9 +35,13 @@ def load_config(team_id: str) -> BatchConfig:
     if not slack_bot_token:
         raise RuntimeError(f"Missing Slack bot token for team {team_id}.")
 
+    detection_mode = _get_env("DETECTION_MODE").strip().lower()
+    use_bedrock = detection_mode == "bedrock"
+
     return BatchConfig(
         slack_bot_token=slack_bot_token,
-        openai_api_key=get_secret("OPENAI_API_KEY_PARAM_NAME"),
+        # Bedrock で判定するときは OpenAI のキーは要らない (SSM にパラメータが無くても動くように読まない)
+        openai_api_key="" if use_bedrock else get_secret("OPENAI_API_KEY_PARAM_NAME"),
         openai_model=_get_env("OPENAI_MODEL", default="gpt-4o-mini"),
         notion_api_key=get_secret("NOTION_API_KEY_PARAM_NAME"),
         notion_db_id=_get_env("NOTION_DB_ID"),
@@ -40,4 +49,6 @@ def load_config(team_id: str) -> BatchConfig:
         use_mock_openai=_get_env("USE_MOCK_OPENAI", default="false").lower() == "true",
         max_messages_per_invoke=int(_get_env("BATCH_MAX_MESSAGES_PER_INVOKE", default="2000")),
         sleep_ms=int(_get_env("BATCH_SLEEP_MS", default="100")),
+        detection_mode=detection_mode,
+        bedrock_model_id=_get_env("BEDROCK_MODEL_ID") or DEFAULT_BEDROCK_MODEL_ID,
     )
