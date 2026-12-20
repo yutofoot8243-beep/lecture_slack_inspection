@@ -88,7 +88,8 @@ cd evals/promptfoo
 cd evals/promptfoo
 ../.venv/bin/python split_dataset.py <データセットのパス>/eval_posts.jsonl
 # → datasets/split.json・eval_posts_dev.jsonl（シナリオ 39・214 件）・eval_posts_test.jsonl（シナリオ 25・140 件）
-../.venv/bin/python load_dataset.py datasets/eval_posts_dev.jsonl   # dev で評価するとき（testcases.yaml を作り直す）
+../.venv/bin/python load_dataset.py datasets/eval_posts_dev.jsonl  --output datasets/testcases_dev.yaml    # promptfooconfig.bedrock.dev.yml が使う
+../.venv/bin/python load_dataset.py datasets/eval_posts_test.jsonl --output datasets/testcases_test.yaml   # promptfooconfig.bedrock.test.yml が使う
 ```
 
 - ベースラインは、全件・dev・test のそれぞれで出しておく（発注書の M-3 は全件。改善前後の比較は test で行う）
@@ -165,15 +166,24 @@ export AWS_PROFILE=...            # またはアクセスキーの環境変数
 export BEDROCK_REGION=...         # 例: ap-northeast-1
 
 # 費用の計算に使う単価（USD / 100 万トークン）。地域・モデルで違うので、公式の価格ページで確かめて入れる
-# 無ければ費用は 0 として数え、警告が出る
+# 無ければ費用は 0 として数え、警告が出る。BEDROCK_PRICE_CACHED はキャッシュから読んだ入力の単価（無ければ通常の入力と同じ）
 export BEDROCK_PRICE_IN=...
 export BEDROCK_PRICE_OUT=...
+export BEDROCK_PRICE_CACHED=...
 
 # まず数件で試す → 全件
 npx promptfoo eval -c promptfooconfig.bedrock.yml --filter-first-n 5 --no-cache -o output/bedrock_smoke.json
 npx promptfoo eval -c promptfooconfig.bedrock.yml --repeat 3 --no-cache -o output/bedrock.json
 ../.venv/bin/python summarize.py output/bedrock.json --csv output/bedrock_summary.csv
+
+# 開発用（dev）・最終評価用（test）で測る（datasets/testcases_dev.yaml・testcases_test.yaml を使う。作り方は上の「開発用（dev）と最終評価用（test）に分ける」）
+# この 2 つの設定には Nova Lite と Nova Micro の両方が書いてあるので、--filter-providers で 1 つに絞る
+npx promptfoo eval -c promptfooconfig.bedrock.dev.yml  --filter-providers '^bedrock-nova-lite$' --repeat 3 --no-cache -o output/bedrock_dev.json
+npx promptfoo eval -c promptfooconfig.bedrock.test.yml --filter-providers '^bedrock-nova-lite$' --repeat 3 --no-cache -o output/bedrock_test.json
 ```
+
+- プロンプトキャッシュ：`bedrock` モードは、投稿ごとに変わらない部分（運営の方針と全条文）の後ろにキャッシュの区切り（`cachePoint`）を置く。2 件目からはこの部分がキャッシュから読まれ、入力の単価が下がる（Nova Lite・東京で 0.072 → 0.018 USD / 100 万トークン）。キャッシュは 5 分で切れる。環境変数 `BEDROCK_PROMPT_CACHE=false` で使わない形に戻せる
+- 費用の数え方：キャッシュを使うと、Bedrock の `inputTokens` はキャッシュの外の分だけになる。入力の合計は `inputTokens + cacheReadInputTokens + cacheWriteInputTokens` で数え、書き込みは通常の入力の単価で数える
 
 - モデルは `promptfooconfig.bedrock.yml` の `model`（無ければ環境変数 `BEDROCK_MODEL_ID`、既定は `amazon.nova-lite-v1:0`）。地域によっては推論プロファイルの ID（`apac.`・`us.` などで始まる）を使う
 - `summarize.py` は、Bedrock の呼び出しの結果（`stopReason` か例外の種類）も数える。`tool_use` 以外が多いときは、答えの形が崩れている
