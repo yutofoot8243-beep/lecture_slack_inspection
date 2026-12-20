@@ -52,6 +52,11 @@ def _tool_response(name: str, answer: dict) -> dict:
     }
 
 
+def _prompt_text(kwargs) -> str:
+    """converse に渡したプロンプトの文を全部つなげる (キャッシュの区切りで分かれていても)"""
+    return "".join(b.get("text", "") for b in kwargs["messages"][0]["content"])
+
+
 def _detector(articles_file, openai_client, bedrock_client, mode="bedrock"):
     return ViolationDetector(
         openai_client=openai_client,
@@ -99,7 +104,7 @@ def test_bedrock_warn_pipeline(mocker, articles_file, openai_client):
     first = bedrock.converse.call_args_list[0].kwargs
     assert first["modelId"] == MODEL_ID
     assert first["inferenceConfig"]["temperature"] == BEDROCK_TEMPERATURE == 0.0
-    prompt = first["messages"][0]["content"][0]["text"]
+    prompt = _prompt_text(first)
     assert "Join my WhatsApp group!" in prompt
     assert _DECISION_TEXT_PLACEHOLDER not in prompt
     tool = first["toolConfig"]["tools"][0]["toolSpec"]
@@ -142,13 +147,55 @@ def test_bedrock_schema_puts_decision_last(articles_file, openai_client):
     schema = kwargs["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
     assert list(schema["properties"]) == ["act", "policy", "candidates", "reason", "decision"]
     assert schema["required"] == ["act", "policy", "candidates", "reason", "decision"]
-    prompt = kwargs["messages"][0]["content"][0]["text"]
+    prompt = _prompt_text(kwargs)
     assert "decision は最後に" in prompt
     assert "decision を最初に書く" not in prompt
     # 投稿者自身の行為で決める判断の例 (bedrock だけ)
     assert "## 判断の例" in prompt
     assert result.is_violation is False
     assert result.reason == "[bedrock] 自己紹介 (方針: 警告しない: 自己紹介)"
+
+
+# プロンプトキャッシュ: 投稿の欄より前 (方針・条文) → キャッシュの区切り → 投稿の欄以降、の順に渡す。
+# 前半は投稿が違っても同じ文 (同じでなければキャッシュが当たらない)
+def test_bedrock_prompt_cache_prefix_is_shared(monkeypatch, articles_file, openai_client):
+    monkeypatch.delenv("BEDROCK_PROMPT_CACHE", raising=False)
+    bedrock = MagicMock()
+    bedrock.converse.return_value = _tool_response("warn_decision_cands", {
+        "act": "挨拶", "policy": "該当なし", "candidates": [], "reason": "雑談", "decision": "safe"})
+    det = _detector(articles_file, openai_client, bedrock)
+
+    det.detect("Hello from Kenya")
+    det.detect("こんにちは、東京から参加しています")
+
+    first, second = (c.kwargs["messages"][0]["content"] for c in bedrock.converse.call_args_list)
+    for content, post in ((first, "Hello from Kenya"), (second, "こんにちは、東京から参加しています")):
+        assert len(content) == 3
+        assert content[1] == {"cachePoint": {"type": "default"}}
+        assert post not in content[0]["text"]
+        assert post in content[2]["text"]
+        assert content[2]["text"].startswith("## 投稿内容")
+        assert _DECISION_TEXT_PLACEHOLDER not in content[2]["text"]
+        assert "## 運営の判断方針" in content[0]["text"]
+        # 並び順は変えない: 投稿の欄のあとに、条文の選び方・判断の例・出力の指示
+        assert "## 判断の例" not in content[0]["text"]
+        assert content[2]["text"].index(post) < content[2]["text"].index("## 判断の例")
+    assert first[0]["text"] == second[0]["text"]
+
+
+# BEDROCK_PROMPT_CACHE=false ならキャッシュの区切りを入れず、これまでどおり 1 つの文で渡す
+def test_bedrock_prompt_cache_disabled(monkeypatch, articles_file, openai_client):
+    monkeypatch.setenv("BEDROCK_PROMPT_CACHE", "false")
+    bedrock = MagicMock()
+    bedrock.converse.return_value = _tool_response("warn_decision_cands", {
+        "act": "挨拶", "policy": "該当なし", "candidates": [], "reason": "雑談", "decision": "safe"})
+
+    _detector(articles_file, openai_client, bedrock).detect("Hello from Kenya")
+
+    content = bedrock.converse.call_args.kwargs["messages"][0]["content"]
+    assert len(content) == 1
+    assert "Hello from Kenya" in content[0]["text"]
+    assert "## 判断の例" in content[0]["text"]
 
 
 # 予備経路 (luna) の出力の形は変えない (decision が先頭、act・policy は無い)

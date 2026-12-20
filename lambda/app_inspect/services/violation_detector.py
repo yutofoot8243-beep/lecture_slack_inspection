@@ -47,6 +47,13 @@ _PROMPTS_DIR = os.path.join(_DATA_DIR, "prompts")
 _RESPONSE_FORMAT_PATH = os.path.join(_PROMPTS_DIR, "judge_violation.response_format.json")
 
 _DECISION_TEXT_PLACEHOLDER = "(input の投稿)"
+# judge_decision.txt の投稿の欄の見出し。bedrock ではここから後ろだけを、キャッシュの区切りの後ろに置く
+_POST_SECTION_HEADING = "## 投稿内容"
+
+
+def _bedrock_prompt_cache_enabled() -> bool:
+    """Bedrock のプロンプトキャッシュを使うか (環境変数 BEDROCK_PROMPT_CACHE。既定は使う。false・0・no で使わない)"""
+    return os.environ.get("BEDROCK_PROMPT_CACHE", "true").strip().lower() not in ("false", "0", "no")
 
 _RESPONSE_FORMAT_CACHE: Optional[dict] = None
 
@@ -336,15 +343,18 @@ class ViolationDetector:
             "reason": r.get("reason", ""),
         }
 
-    def _structured_json(self, prompt: str, response_format: dict) -> dict:
+    def _structured_json(self, prompt: str, response_format: dict, cache_prefix: Optional[str] = None) -> dict:
         """JSON の形を決めて LLM に答えさせ、dict で返す。
 
         OpenAI: response_format (json_schema) をそのまま渡す (従来どおり)。
         Bedrock: 同じスキーマのツールを 1 つ渡し、toolChoice でそのツールを呼ばせて、入力を答えとして読む。
+        cache_prefix: 投稿ごとに変わらないプロンプトの前半 (Bedrock ではキャッシュの区切りの前に置く)
         """
         if self.detection_mode == "bedrock":
             js = response_format["json_schema"]
-            return self._converse_json(prompt, js["name"], js["schema"])
+            return self._converse_json(prompt, js["name"], js["schema"], cache_prefix=cache_prefix)
+        if cache_prefix:
+            prompt = cache_prefix + prompt
 
         resp = self.client.chat.completions.create(
             model=self.judge_model,
@@ -369,7 +379,15 @@ class ViolationDetector:
             )
         return self._bedrock_client
 
-    def _converse_json(self, prompt: str, tool_name: str, schema: dict) -> dict:
+    def _converse_json(self, prompt: str, tool_name: str, schema: dict, cache_prefix: Optional[str] = None) -> dict:
+        # cache_prefix があれば、それとキャッシュの区切り (cachePoint) を投稿の前に置く。区切りより前が
+        # キャッシュから読まれると、その分の入力の単価が下がる (Nova Lite: 0.072 → 0.018 USD / 100 万トークン)。
+        # Nova は区切りより前に 1,000 トークン以上が要り、キャッシュは 5 分で切れる
+        # (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)
+        if cache_prefix:
+            content = [{"text": cache_prefix}, {"cachePoint": {"type": "default"}}, {"text": prompt}]
+        else:
+            content = [{"text": prompt}]
         # Nova のツールの inputSchema は、最上位に type・properties・required しか書けない
         # (https://docs.aws.amazon.com/nova/latest/userguide/tool-use-definition.html)
         tool_schema = {k: v for k, v in schema.items() if k in ("type", "properties", "required")}
@@ -390,7 +408,7 @@ class ViolationDetector:
             try:
                 resp = self._get_bedrock_client().converse(
                     modelId=self.judge_model,
-                    messages=[{"role": "user", "content": [{"text": prompt}]}],
+                    messages=[{"role": "user", "content": content}],
                     inferenceConfig={"temperature": temperature, "maxTokens": BEDROCK_MAX_TOKENS},
                     toolConfig=tool_config,
                 )
@@ -530,9 +548,8 @@ class ViolationDetector:
         articles_text = _articles_text(articles)
 
         template = _load_prompt("judge_decision.txt")
-        part1 = _render_template(template, articles_text=articles_text).replace(
-            _DECISION_TEXT_PLACEHOLDER, text
-        )
+        rendered = _render_template(template, articles_text=articles_text)
+        part1 = rendered.replace(_DECISION_TEXT_PLACEHOLDER, text)
         part2 = _load_prompt("article_guide.txt")
         article_ids = [a["id"] for a in articles]
         candidates_schema = {
@@ -559,6 +576,13 @@ class ViolationDetector:
                 "reason": {"type": "string"},
             }
         prompt = part1 + part2 + part3
+        cache_prefix = None
+        post_at = rendered.rfind(_POST_SECTION_HEADING)
+        if self.detection_mode == "bedrock" and _bedrock_prompt_cache_enabled() and post_at >= 0:
+            # 投稿の欄より前 (方針・条文) をキャッシュする。並び順は変えない (投稿の欄 → 条文の選び方 → 例・出力の指示)。
+            # 例・出力の指示までキャッシュに入れようと投稿を最後に回すと、dev の誤検知が増えた (5.3 → 10 件)
+            cache_prefix = rendered[:post_at]
+            prompt = rendered[post_at:].replace(_DECISION_TEXT_PLACEHOLDER, text) + part2 + part3
 
         response_format = {
             "type": "json_schema",
@@ -576,7 +600,7 @@ class ViolationDetector:
 
         tag = "[bedrock]" if self.detection_mode == "bedrock" else "[luna]"
         try:
-            r = self._structured_json(prompt, response_format)
+            r = self._structured_json(prompt, response_format, cache_prefix=cache_prefix)
 
             decision = r.get("decision")
             if self.detection_mode == "bedrock" and decision not in ("warn", "safe"):

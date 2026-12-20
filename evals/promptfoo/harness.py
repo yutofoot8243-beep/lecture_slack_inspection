@@ -119,7 +119,13 @@ class RecordingBedrock:
             _calls().append(rec)
             raise
         u = resp.get("usage", {}) or {}
-        rec.update({"in": u.get("inputTokens", 0) or 0, "cached": u.get("cacheReadInputTokens", 0) or 0,
+        # プロンプトキャッシュを使うと inputTokens はキャッシュの外の分だけになる。入力の合計は
+        # inputTokens + cacheReadInputTokens + cacheWriteInputTokens
+        # (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)。
+        # 書き込みは通常の入力の単価で数える (Nova Lite・Micro の書き込みの単価は価格表に無いため、控えめに)
+        read = u.get("cacheReadInputTokens", 0) or 0
+        write = u.get("cacheWriteInputTokens", 0) or 0
+        rec.update({"in": (u.get("inputTokens", 0) or 0) + read + write, "cached": read, "cache_write": write,
                     "out": u.get("outputTokens", 0) or 0, "sec": round(time.time() - t0, 3),
                     "status": resp.get("stopReason")})
         _calls().append(rec)
