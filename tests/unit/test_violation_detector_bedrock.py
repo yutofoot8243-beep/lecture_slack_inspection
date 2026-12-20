@@ -127,6 +127,44 @@ def test_bedrock_safe_skips_stage2(articles_file, openai_client):
     assert result.reason == "[bedrock] 自己紹介"
 
 
+# 考えてから決めさせる: 行為の要約・当てはまる方針・候補・理由を書いてから decision (プロパティの順序もこの順)。
+# 出力の指示は bedrock 用のファイルを使い、予備経路 (luna) の「decision を最初に書く」指示は使わない
+def test_bedrock_schema_puts_decision_last(articles_file, openai_client):
+    bedrock = MagicMock()
+    bedrock.converse.return_value = _tool_response("warn_decision_cands", {
+        "act": "自己紹介をしている", "policy": "警告しない: 自己紹介", "candidates": ["11-xvi"],
+        "reason": "自己紹介", "decision": "safe"})
+
+    result = _detector(articles_file, openai_client, bedrock).detect("Hello, I'm from Kenya.")
+
+    kwargs = bedrock.converse.call_args.kwargs
+    schema = kwargs["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+    assert list(schema["properties"]) == ["act", "policy", "candidates", "reason", "decision"]
+    assert schema["required"] == ["act", "policy", "candidates", "reason", "decision"]
+    prompt = kwargs["messages"][0]["content"][0]["text"]
+    assert "decision は最後に" in prompt
+    assert "decision を最初に書く" not in prompt
+    assert result.is_violation is False
+    assert result.reason == "[bedrock] 自己紹介 (方針: 警告しない: 自己紹介)"
+
+
+# 予備経路 (luna) の出力の形は変えない (decision が先頭、act・policy は無い)
+def test_luna_schema_unchanged(articles_file, openai_client):
+    resp = MagicMock()
+    resp.choices = [MagicMock()]
+    resp.choices[0].message.content = json.dumps({"decision": "safe", "candidates": [], "reason": "雑談"})
+    openai_client.chat.completions.create.return_value = resp
+
+    det = ViolationDetector(openai_client=openai_client, judge_model="gpt-6-luna",
+                            articles_path=articles_file, detection_mode="luna")
+    det.detect("hello")
+
+    kwargs = openai_client.chat.completions.create.call_args.kwargs
+    schema = kwargs["response_format"]["json_schema"]["schema"]
+    assert list(schema["properties"]) == ["decision", "candidates", "reason"]
+    assert "decision を最初に書く" in kwargs["messages"][0]["content"]
+
+
 # warn/safe 以外の値は、黙って safe にせず判定の失敗にする (評価で取りこぼしと分けて数えられるように)
 def test_bedrock_invalid_decision_is_error(articles_file, openai_client):
     bedrock = MagicMock()

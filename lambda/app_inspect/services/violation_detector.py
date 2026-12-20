@@ -518,10 +518,32 @@ class ViolationDetector:
             _DECISION_TEXT_PLACEHOLDER, text
         )
         part2 = _load_prompt("article_guide.txt")
-        part3 = _load_prompt("judge_decision_chat_output.txt")
+        article_ids = [a["id"] for a in articles]
+        candidates_schema = {
+            "type": "array",
+            "items": {"type": "string", "enum": article_ids},
+        }
+        if self.detection_mode == "bedrock":
+            # bedrock: 考えてから決めさせる。行為の要約 (日本語) → 当てはまる運営方針 → 条文の候補 → 理由 → decision の順に
+            # 書かせる (プロパティの順序もこの順)。decision を先に書かせると、条文の候補は正しいのに decision だけ safe に
+            # なる取りこぼしや、単語に反応した誤検知が出ていた。予備経路 (luna) の出力指示は変えない
+            part3 = _load_prompt("judge_decision_bedrock_output.txt")
+            properties = {
+                "act": {"type": "string"},
+                "policy": {"type": "string"},
+                "candidates": candidates_schema,
+                "reason": {"type": "string"},
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+            }
+        else:
+            part3 = _load_prompt("judge_decision_chat_output.txt")
+            properties = {
+                "decision": {"type": "string", "enum": ["warn", "safe"]},
+                "candidates": candidates_schema,
+                "reason": {"type": "string"},
+            }
         prompt = part1 + part2 + part3
 
-        article_ids = [a["id"] for a in articles]
         response_format = {
             "type": "json_schema",
             "json_schema": {
@@ -529,15 +551,8 @@ class ViolationDetector:
                 "strict": True,
                 "schema": {
                     "type": "object",
-                    "properties": {
-                        "decision": {"type": "string", "enum": ["warn", "safe"]},
-                        "candidates": {
-                            "type": "array",
-                            "items": {"type": "string", "enum": article_ids},
-                        },
-                        "reason": {"type": "string"},
-                    },
-                    "required": ["decision", "candidates", "reason"],
+                    "properties": properties,
+                    "required": list(properties),
                     "additionalProperties": False,
                 },
             },
@@ -582,6 +597,10 @@ class ViolationDetector:
             else:
                 article_id = None
                 final_reason = f"{tag} {step1_reason}"
+                policy = r.get("policy")
+                if self.detection_mode == "bedrock" and isinstance(policy, str) and policy.strip():
+                    # 取りこぼしの分析のため、どの方針に当てはめて safe にしたかを残す
+                    final_reason += f" (方針: {policy.strip()})"
 
             return {
                 "is_violation": is_warn,
