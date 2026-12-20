@@ -59,6 +59,18 @@ def _bedrock_prompt_cache_enabled() -> bool:
     """Bedrock のプロンプトキャッシュを使うか (環境変数 BEDROCK_PROMPT_CACHE。既定は使う。false・0・no で使わない)"""
     return os.environ.get("BEDROCK_PROMPT_CACHE", "true").strip().lower() not in ("false", "0", "no")
 
+
+# 投稿の欄はコードブロック (3 つのバッククォート) で囲んでいる。投稿の中のバッククォートで欄を閉じ、方針や出力の指示を
+# まねた文をプロンプトの一部に見せかけられないよう、bedrock では 3 つ以上続くバッククォートを置き換える (任意要件 O-3)
+_FENCE_RE = re.compile(r"`{3,}")
+_FENCE_REPLACEMENT = "'" * 3
+
+
+def _neutralize_post(text: str) -> str:
+    """投稿の欄を閉じられないようにする (投稿の意味は変えない)"""
+    return _FENCE_RE.sub(_FENCE_REPLACEMENT, text or "")
+
+
 _RESPONSE_FORMAT_CACHE: Optional[dict] = None
 
 _DEFAULT_JUDGE_PROMPT = """あなたはSlack投稿のガイドライン違反を判定するアシスタントです。
@@ -557,6 +569,9 @@ class ViolationDetector:
 
         template = _load_prompt("judge_decision.txt")
         rendered = _render_template(template, articles_text=articles_text)
+        if self.detection_mode == "bedrock":
+            # 1 段目・2 段目 (条文の選択) の両方で、投稿の欄を閉じられないようにする (O-3)
+            text = _neutralize_post(text)
         part1 = rendered.replace(_DECISION_TEXT_PLACEHOLDER, text)
         part2 = _load_prompt("article_guide.txt")
         article_ids = [a["id"] for a in articles]
