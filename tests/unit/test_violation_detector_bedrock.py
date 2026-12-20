@@ -145,6 +145,8 @@ def test_bedrock_schema_puts_decision_last(articles_file, openai_client):
     prompt = kwargs["messages"][0]["content"][0]["text"]
     assert "decision は最後に" in prompt
     assert "decision を最初に書く" not in prompt
+    # 投稿者自身の行為で決める判断の例 (bedrock だけ)
+    assert "## 判断の例" in prompt
     assert result.is_violation is False
     assert result.reason == "[bedrock] 自己紹介 (方針: 警告しない: 自己紹介)"
 
@@ -164,6 +166,7 @@ def test_luna_schema_unchanged(articles_file, openai_client):
     schema = kwargs["response_format"]["json_schema"]["schema"]
     assert list(schema["properties"]) == ["decision", "candidates", "reason"]
     assert "decision を最初に書く" in kwargs["messages"][0]["content"]
+    assert "## 判断の例" not in kwargs["messages"][0]["content"]
 
 
 # warn/safe 以外の値は、黙って safe にせず判定の失敗にする (評価で取りこぼしと分けて数えられるように)
