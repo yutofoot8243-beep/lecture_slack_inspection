@@ -31,6 +31,8 @@ team_logs.json
 
 # 講義の動画と文字起こし（このリポジトリの成果物ではない）
 *.mp4
+# 最終課題のデモ動画だけは成果物として入れる
+!docs/pjt04/demo.mp4
 video*.txt
 
 # Claude の作業ルール・設定・記録（commit しない。手元で使う）
